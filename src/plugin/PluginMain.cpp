@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <algorithm>
+#include <coreinit/time.h>
 #include <gx2/display.h>
 #include <gx2/registers.h>
 #include <gx2/surface.h>
@@ -63,6 +64,10 @@ enum Drc1VideoRate : uint32_t {
     DRC1_VIDEO_RATE_FULL = 0,
     DRC1_VIDEO_RATE_HALF = 1,
     DRC1_VIDEO_RATE_THIRD = 2,
+    // Time-based rather than counter-based: see DecideDrcCopies().
+    DRC1_VIDEO_RATE_AUTO = 3,
+    DRC1_VIDEO_RATE_MINIMAL = 4,
+    DRC1_VIDEO_RATE_LAST = DRC1_VIDEO_RATE_MINIMAL,
 };
 
 constexpr bool kDefaultPluginEnabled = false;
@@ -128,6 +133,8 @@ ConfigItemMultipleValuesPair sDrc1VideoRateValues[] = {
         {DRC1_VIDEO_RATE_FULL, "Full (every frame)"},
     {DRC1_VIDEO_RATE_HALF, "Half (every 2nd frame)"},
     {DRC1_VIDEO_RATE_THIRD, "Third (every 3rd frame)"},
+    {DRC1_VIDEO_RATE_AUTO, "Auto (30 FPS max)"},
+    {DRC1_VIDEO_RATE_MINIMAL, "Minimal (every 60th frame)"},
 };
 
 ConfigItemMultipleValuesPair sControllerMappingValues[] = {
@@ -168,6 +175,10 @@ GX2ColorBuffer sCachedTvColorBuffer = {};
 bool sHasCachedTvColorBuffer = false;
 uint32_t sDrc0VideoFrameCounter = 0;
 uint32_t sDrc1VideoFrameCounter = 0;
+// Only used by DRC1_VIDEO_RATE_AUTO.
+OSTime sLastDrcFrameTime = 0;
+OSTime sLastDrc0CopyTime = 0;
+OSTime sLastDrc1CopyTime = 0;
 uint32_t sVPADHookCalls = 0;
 uint32_t sVPADMergedCalls = 0;
 uint32_t sVPADDrc1ReadAttempts = 0;
@@ -206,7 +217,22 @@ uint8_t sSyntheticRumblePatternOff = 0x00;
 
 void ApplyDualDrcMode(bool enabled);
 
+// Saving makes the plugin backend re-read, parse and rewrite a JSON file on
+// the SD card, synchronously. Settings can change from inside VPADRead (the
+// button combos), i.e. on the game's own thread mid-frame, so changes only
+// mark the settings dirty and the write happens at a point where a short
+// stall is harmless: config menu closed, HOME pressed, or application exit.
+bool sSettingsDirty = false;
+
+void MarkSettingsDirty() {
+    sSettingsDirty = true;
+}
+
 void SaveSettingsToStorage() {
+    if (!sSettingsDirty) {
+        return;
+    }
+    sSettingsDirty = false;
     WUPSStorageAPI_StoreBool(nullptr, kStorageKeyEnabled, sPluginEnabled);
     WUPSStorageAPI_StoreU32(nullptr, kStorageKeyControllerMode, sControllerMode);
     WUPSStorageAPI_StoreU32(nullptr, kStorageKeyVideoFeedMode, sVideoFeedMode);
@@ -257,14 +283,14 @@ void LoadSettingsFromStorage() {
 
     uint32_t drc0VideoRate = kDefaultDrc0VideoRate;
     if (WUPSStorageAPI_GetU32(nullptr, kStorageKeyDrc0VideoRate, &drc0VideoRate) == WUPS_STORAGE_ERROR_SUCCESS) {
-        if (drc0VideoRate <= DRC1_VIDEO_RATE_THIRD) {
+        if (drc0VideoRate <= DRC1_VIDEO_RATE_LAST) {
             sDrc0VideoRate = drc0VideoRate;
         }
     }
 
     uint32_t drc1VideoRate = kDefaultDrc1VideoRate;
     if (WUPSStorageAPI_GetU32(nullptr, kStorageKeyDrc1VideoRate, &drc1VideoRate) == WUPS_STORAGE_ERROR_SUCCESS) {
-        if (drc1VideoRate <= DRC1_VIDEO_RATE_THIRD) {
+        if (drc1VideoRate <= DRC1_VIDEO_RATE_LAST) {
             sDrc1VideoRate = drc1VideoRate;
         }
     }
@@ -288,7 +314,7 @@ void ToggleControllerMode() {
     } else {
         sControllerMode = CONTROLLER_MODE_MIRRORED;
     }
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void CheckControllerModeToggleCombo(const VPADStatus *buffers, int32_t readCount, bool &comboLatched) {
@@ -317,7 +343,7 @@ void ToggleVideoFeedMode() {
     } else {
         sVideoFeedMode = VIDEO_FEED_GAMEPAD;
     }
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void CheckVideoFeedToggleCombo(const VPADStatus *buffers, int32_t readCount, bool &comboLatched) {
@@ -443,47 +469,47 @@ void PluginEnabledChanged(ConfigItemBoolean *, bool newValue) {
     if (!sPluginEnabled && sPairing.getState() == DrcPairing::STATE_PAIRING) {
         sPairing.stopPairing();
     }
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void ControllerModeChanged(ConfigItemMultipleValues *, uint32_t newValue) {
     sControllerMode = newValue;
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void VideoFeedModeChanged(ConfigItemMultipleValues *, uint32_t newValue) {
     sVideoFeedMode = newValue;
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void MotionModeChanged(ConfigItemMultipleValues *, uint32_t newValue) {
     sMotionMode = newValue;
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void TouchModeChanged(ConfigItemMultipleValues *, uint32_t newValue) {
     sTouchMode = newValue;
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void Drc0VideoRateChanged(ConfigItemMultipleValues *, uint32_t newValue) {
     sDrc0VideoRate = newValue;
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void Drc1VideoRateChanged(ConfigItemMultipleValues *, uint32_t newValue) {
     sDrc1VideoRate = newValue;
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void ControllerMappingChanged(ConfigItemMultipleValues *, uint32_t newValue) {
     sSyntheticControllerChannel = newValue;
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 void PerformanceModeChanged(ConfigItemBoolean *, bool newValue) {
     sPerformanceModeEnabled = newValue;
-    SaveSettingsToStorage();
+    MarkSettingsDirty();
 }
 
 uint32_t MapVpadButtonsToWpadPro(uint32_t vpadButtons) {
@@ -744,6 +770,65 @@ WUPS_MUST_REPLACE_FOR_PROCESS(GX2SetDRCBuffer,
                               GX2SetDRCBuffer,
                               WUPS_FP_TARGET_PROCESS_GAME_AND_MENU);
 
+uint32_t GetVideoRateDivisor(uint32_t rate) {
+    switch (rate) {
+        case DRC1_VIDEO_RATE_HALF:
+            return 2;
+        case DRC1_VIDEO_RATE_THIRD:
+            return 3;
+        case DRC1_VIDEO_RATE_MINIMAL:
+            return 60;
+        default:
+            return 1;
+    }
+}
+
+// Decides which GamePads get a fresh image for the current GamePad frame.
+//
+// "Auto": Nintendo stated that with two GamePads connected each one runs at
+// 30 FPS at most, so in a 60 FPS game every other copy is wasted GPU time.
+// Dropping a fixed fraction of frames would needlessly cut 30 FPS games to
+// 15, so go by elapsed time instead: 25ms sits halfway between one and two
+// 60Hz frames, which halves 60 FPS games and leaves 30 FPS games untouched.
+// If both GamePads are due in the same short frame, DRC1 waits for the next
+// one, so the two copies land on alternating frames instead of piling onto
+// one. That can't starve DRC1: next time either DRC0 isn't due, or the frame
+// was long enough that no deferral happens.
+//
+// dualVideoActive is false when DRC1 isn't being sent video; DRC0 then has
+// no 30 FPS limit, so Auto doesn't throttle it.
+void DecideDrcCopies(bool dualVideoActive, bool &copyDrc0, bool &copyDrc1) {
+    const bool drc0Auto = (sDrc0VideoRate == DRC1_VIDEO_RATE_AUTO) && dualVideoActive;
+    const bool drc1Auto = (sDrc1VideoRate == DRC1_VIDEO_RATE_AUTO) && dualVideoActive;
+
+    copyDrc0 = (++sDrc0VideoFrameCounter % GetVideoRateDivisor(sDrc0VideoRate)) == 0;
+    copyDrc1 = dualVideoActive && (++sDrc1VideoFrameCounter % GetVideoRateDivisor(sDrc1VideoRate)) == 0;
+    if (!drc0Auto && !drc1Auto) {
+        return;
+    }
+
+    const OSTime now = OSGetSystemTime();
+    const OSTime minInterval = static_cast<OSTime>(OSMillisecondsToTicks(25));
+    const bool shortFrame = (now - sLastDrcFrameTime) < minInterval;
+    sLastDrcFrameTime = now;
+
+    if (drc0Auto) {
+        copyDrc0 = (now - sLastDrc0CopyTime) >= minInterval;
+    }
+    if (drc1Auto) {
+        copyDrc1 = (now - sLastDrc1CopyTime) >= minInterval;
+        if (copyDrc1 && copyDrc0 && drc0Auto && shortFrame) {
+            copyDrc1 = false;
+        }
+    }
+    if (copyDrc0) {
+        sLastDrc0CopyTime = now;
+    }
+    if (copyDrc1) {
+        sLastDrc1CopyTime = now;
+    }
+}
+
 DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *colorBuffer, GX2ScanTarget scanTarget) {
     sGX2CopyToScanBufferCalls++;
 
@@ -755,13 +840,12 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *colorB
     // on skipped calls rather than losing any rendering work. Never
     // applies to the TV target -- TV output is never touched here.
     bool isDrc0Target = (scanTarget == GX2_SCAN_TARGET_DRC || scanTarget == GX2_SCAN_TARGET_DRC0);
-    bool skipDrc0CopyThisCall = false;
-    if (isDrc0Target && sPluginEnabled && sExperimentalPatchEnabled && sDrc0VideoRate != DRC1_VIDEO_RATE_FULL) {
-        sDrc0VideoFrameCounter++;
-        uint32_t drc0VideoDivisor = (sDrc0VideoRate == DRC1_VIDEO_RATE_HALF) ? 2 : 3;
-        skipDrc0CopyThisCall = (sDrc0VideoFrameCounter % drc0VideoDivisor) != 0;
+    bool copyDrc0 = true;
+    bool copyDrc1 = false;
+    if (isDrc0Target && sPluginEnabled && sExperimentalPatchEnabled) {
+        DecideDrcCopies(!sPerformanceModeEnabled && sDrcBufferIsDoubleSized, copyDrc0, copyDrc1);
     }
-    if (!skipDrc0CopyThisCall) {
+    if (copyDrc0) {
         real_GX2CopyColorBufferToScanBuffer(colorBuffer, scanTarget);
     }
 
@@ -807,14 +891,7 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *colorB
         // just keeps showing its last copied frame in between rather than
         // freezing, the same way it would if the game itself were only
         // updating at a lower rate.
-        sDrc1VideoFrameCounter++;
-        uint32_t drc1VideoDivisor = 1;
-        if (sDrc1VideoRate == DRC1_VIDEO_RATE_HALF) {
-            drc1VideoDivisor = 2;
-        } else if (sDrc1VideoRate == DRC1_VIDEO_RATE_THIRD) {
-            drc1VideoDivisor = 3;
-        }
-        if ((sDrc1VideoFrameCounter % drc1VideoDivisor) != 0) {
+        if (!copyDrc1) {
             return;
         }
 
@@ -863,8 +940,12 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
         // treat this as the "new frame" boundary for the shared DRC1
         // fetch cache (see FetchDrc1Vpad).
         sDrc1CacheValidThisFrame = false;
-        CheckControllerModeToggleCombo(buffers, readCount, sControllerModeToggleComboLatched);
-        CheckVideoFeedToggleCombo(buffers, readCount, sVideoFeedToggleComboLatched);
+        // Both combos are ordinary in-game inputs, so leave them alone while
+        // the plugin is off rather than silently flipping its settings.
+        if (sPluginEnabled) {
+            CheckControllerModeToggleCombo(buffers, readCount, sControllerModeToggleComboLatched);
+            CheckVideoFeedToggleCombo(buffers, readCount, sVideoFeedToggleComboLatched);
+        }
     }
 
     if (!sPluginEnabled || !sExperimentalPatchEnabled) {
@@ -1641,6 +1722,10 @@ INITIALIZE_PLUGIN() {
 }
 
 ON_APPLICATION_START() {
+    // Plugin globals outlive the application. The cached TV buffer points
+    // into the previous application's memory, and its scan buffer is gone.
+    sHasCachedTvColorBuffer = false;
+    sDrcBufferIsDoubleSized = false;
     if (sPluginEnabled) {
         ApplyDualDrcMode(true);
     }
@@ -1653,10 +1738,18 @@ ON_ACQUIRED_FOREGROUND() {
 }
 
 ON_RELEASE_FOREGROUND() {
+    // Foreground-only memory (MEM1), where the TV buffer may live, is lost.
+    sHasCachedTvColorBuffer = false;
+    SaveSettingsToStorage();
     CCRCDCSetMultiDrc(1);
 }
 
+ON_APPLICATION_ENDS() {
+    SaveSettingsToStorage();
+}
+
 DEINITIALIZE_PLUGIN() {
+    SaveSettingsToStorage();
     if (sPairing.getState() == DrcPairing::STATE_PAIRING) {
         sPairing.stopPairing();
     }

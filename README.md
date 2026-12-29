@@ -43,6 +43,12 @@ If using Vanilla by MattKC on the second gamepad, make sure to pair it as the pr
 
 Gamepad Video rate selection in the config menu allows you to set the FPS of the video received by the second and first gamepad. This can add more performance and speed up games at the cost of a laggier display on the Wii U gamepad. Overclocking is necessary for games to run at full speed and have good framerate on the gamepads.
 
+The video rate also has these options:
+
+• Auto (30 FPS max): Nintendo stated that each gamepad runs at up to 30 FPS when two are connected, so this skips the extra copies in 60 FPS games and leaves 30 FPS games alone. When both gamepads are set to Auto, their copies are spread over alternating frames. Set both to Auto for the biggest benefit.
+
+• Minimal (every 60th frame): almost no video cost while keeping the video link up. Worth trying on the second gamepad if "Performance Mode" disconnects it.
+
 # Known Issues
 • Blocks the Aroma Plugin Menu opening on the home menu but not in games due to memory use.
 # Photos:
