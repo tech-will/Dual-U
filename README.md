@@ -36,6 +36,8 @@ To pair, first go into the pairing options menu by going into the Aroma Plugin M
 
 To turn the plugin on, go into the Dual U plugin in the Aroma Plugin Menu and set Plugin Enabled to On. Then restart the console.
 
+Once the console or game has started, turn on the second gamepad with its POWER button.
+
 If something freezes or crashes, the plugin writes what it was doing to `wiiu/dual_u.log` on the SD card. Attach that file when reporting a problem. It can be turned off with the Debug Log option.
 
 The "Performance Mode" toggle causes the second gamepad to disconnect under normal use. To fix this, keep the 

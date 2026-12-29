@@ -155,11 +155,6 @@ ConfigItemMultipleValuesPair sControllerMappingValues[] = {
 };
 
 DrcPairing sPairing;
-int32_t sLastSetMultiResult = 0;
-int32_t sLastSetStateResult = 0;
-int32_t sLastWakeResult = 0;
-uint8_t sLastRequestedState = 0;
-uint8_t sLastMultiValue = 1;
 uint32_t sGX2HookCalls = 0;
 uint32_t sGX2SetDRCEnableCalls = 0;
 uint32_t sGX2SetDRCBufferCalls = 0;
@@ -449,52 +444,17 @@ void FillSyntheticWpadInfo(WPADInfo *outInfo) {
     outInfo->firmware = 0;
 }
 
+// Only sets how many GamePads may connect, like MultiDRCSpaceDemo does. The
+// second GamePad then connects by itself once it is powered on.
+//
+// Don't wake it from here with CCRCDCWowlWakeDrc: that call was seen never
+// returning, and this runs while an application (or the console) is starting
+// up, so it hung the whole console.
 void ApplyDualDrcMode(bool enabled) {
-    // Logged before and after each call: any of these can block.
-    DebugLog::write("ApplyDualDrcMode(%d)", enabled);
-    if (enabled) {
-        DebugLog::write("  CCRCDCSetMultiDrc(2)...");
-        sLastSetMultiResult = CCRCDCSetMultiDrc(2);
-        DebugLog::write("  CCRCDCSetMultiDrc(2) -> %d", static_cast<int>(sLastSetMultiResult));
-        sLastMultiValue = 2;
-
-        CCRCDCWowlWakeDrcArg wakeArg = {};
-        wakeArg.state = CCR_CDC_WAKE_STATE_ACTIVE;
-        DebugLog::write("  CCRCDCWowlWakeDrc...");
-        sLastWakeResult = CCRCDCWowlWakeDrc(&wakeArg);
-        DebugLog::write("  CCRCDCWowlWakeDrc -> 0x%08X", static_cast<unsigned>(sLastWakeResult));
-
-        CCRCDCDrcState drc1State = {};
-        drc1State.state = CCR_CDC_DRC_STATE_ACTIVE;
-        sLastRequestedState = drc1State.state;
-        DebugLog::write("  CCRCDCSysSetDrcState(DRC1, %u)...", static_cast<unsigned>(drc1State.state));
-        sLastSetStateResult = CCRCDCSysSetDrcState(CCR_CDC_DESTINATION_DRC1, &drc1State);
-        DebugLog::write("  CCRCDCSysSetDrcState -> %d", static_cast<int>(sLastSetStateResult));
-        if (sLastSetStateResult != 0) {
-            drc1State.state = CCR_CDC_DRC_STATE_WIIACTIVE;
-            sLastRequestedState = drc1State.state;
-            DebugLog::write("  CCRCDCSysSetDrcState(DRC1, %u)...", static_cast<unsigned>(drc1State.state));
-            sLastSetStateResult = CCRCDCSysSetDrcState(CCR_CDC_DESTINATION_DRC1, &drc1State);
-            DebugLog::write("  CCRCDCSysSetDrcState -> %d", static_cast<int>(sLastSetStateResult));
-            if (sLastSetStateResult != 0) {
-                drc1State.state = CCR_CDC_DRC_STATE_SUBACTIVE;
-                sLastRequestedState = drc1State.state;
-                DebugLog::write("  CCRCDCSysSetDrcState(DRC1, %u)...", static_cast<unsigned>(drc1State.state));
-                sLastSetStateResult = CCRCDCSysSetDrcState(CCR_CDC_DESTINATION_DRC1, &drc1State);
-                DebugLog::write("  CCRCDCSysSetDrcState -> %d", static_cast<int>(sLastSetStateResult));
-            }
-        }
-        return;
-    }
-
-    // Some SDK versions don't expose a DRC disconnect enum; simply
-    // disable multi-DRC mode which will put the system back to single DRC.
-    sLastSetMultiResult = CCRCDCSetMultiDrc(1);
-    DebugLog::write("  CCRCDCSetMultiDrc(1) -> %d", static_cast<int>(sLastSetMultiResult));
-    sLastMultiValue = 1;
-    sLastSetStateResult = 0;
-    sLastWakeResult = 0;
-    sLastRequestedState = 0;
+    const uint8_t numDrcs = enabled ? 2 : 1;
+    DebugLog::write("CCRCDCSetMultiDrc(%u)...", static_cast<unsigned>(numDrcs));
+    const int32_t result = CCRCDCSetMultiDrc(numDrcs);
+    DebugLog::write("CCRCDCSetMultiDrc(%u) -> %d", static_cast<unsigned>(numDrcs), static_cast<int>(result));
 }
 
 void PluginEnabledChanged(ConfigItemBoolean *, bool newValue) {
@@ -1790,7 +1750,6 @@ INITIALIZE_PLUGIN() {
                     static_cast<unsigned>(sDrc0VideoRate),
                     static_cast<unsigned>(sDrc1VideoRate),
                     sPerformanceModeEnabled);
-    ApplyDualDrcMode(sPluginEnabled);
     WUPSConfigAPIOptionsV1 configOptions = {.name = "Dual U"};
     WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
