@@ -1,0 +1,25 @@
+name: Build plugin
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build toolchain image
+        run: docker build -t dual-u-builder .
+      # "make clean" first: build/ holds committed objects from a Windows build.
+      - name: Build .wps
+        run: docker run --rm -v "$PWD:/project" dual-u-builder sh -c "make clean && make"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualDRCHomeMenu
+          path: DualDRCHomeMenu.wps
+          if-no-files-found: error
