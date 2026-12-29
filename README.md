@@ -38,7 +38,7 @@ To turn the plugin on, go into the Dual U plugin in the Aroma Plugin Menu and se
 
 Once the console or game has started, turn on the second gamepad with its POWER button.
 
-If something freezes or crashes, the plugin writes what it was doing to `wiiu/dual_u.log` on the SD card. Attach that file when reporting a problem. It can be turned off with the Debug Log option.
+If something freezes or crashes, turn on the Debug Log option and make it happen again. The plugin then writes what it was doing to `wiiu/dual_u.log` on the SD card. Attach that file when reporting a problem. The option is off by default.
 
 The "Performance Mode" toggle causes the second gamepad to disconnect under normal use. To fix this, keep the 
 second gamepad in the Quick Start menu which somehow controls the Wii U.

@@ -80,7 +80,7 @@ constexpr uint32_t kDefaultTouchMode = TOUCH_MODE_MIRRORED;
 constexpr uint32_t kDefaultDrc0VideoRate = DRC1_VIDEO_RATE_FULL;
 constexpr uint32_t kDefaultDrc1VideoRate = DRC1_VIDEO_RATE_FULL;
 constexpr bool kDefaultPerformanceModeEnabled = false;
-constexpr bool kDefaultDebugLogEnabled = true;
+constexpr bool kDefaultDebugLogEnabled = false;
 // Player 1 (WPAD_CHAN_0), matching the plugin's original fixed behavior.
 constexpr uint32_t kDefaultControllerMappingChannel = WPAD_CHAN_0;
 constexpr const char *kStorageKeyEnabled = "dual_drc_enabled";
