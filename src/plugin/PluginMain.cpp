@@ -1,8 +1,10 @@
 #include "../pairing/DrcPairing.hpp"
+#include "DebugLog.hpp"
 
 #include <cstdio>
 #include <algorithm>
 #include <coreinit/time.h>
+#include <coreinit/title.h>
 #include <gx2/display.h>
 #include <gx2/registers.h>
 #include <gx2/surface.h>
@@ -78,9 +80,11 @@ constexpr uint32_t kDefaultTouchMode = TOUCH_MODE_MIRRORED;
 constexpr uint32_t kDefaultDrc0VideoRate = DRC1_VIDEO_RATE_FULL;
 constexpr uint32_t kDefaultDrc1VideoRate = DRC1_VIDEO_RATE_FULL;
 constexpr bool kDefaultPerformanceModeEnabled = false;
+constexpr bool kDefaultDebugLogEnabled = true;
 // Player 1 (WPAD_CHAN_0), matching the plugin's original fixed behavior.
 constexpr uint32_t kDefaultControllerMappingChannel = WPAD_CHAN_0;
 constexpr const char *kStorageKeyEnabled = "dual_drc_enabled";
+constexpr const char *kStorageKeyDebugLog = "dual_drc_debug_log";
 constexpr const char *kStorageKeyControllerMode = "dual_drc_controller_mode";
 constexpr const char *kStorageKeyVideoFeedMode = "dual_drc_video_feed_mode";
 constexpr const char *kStorageKeyMotionMode = "dual_drc_motion_mode";
@@ -93,7 +97,13 @@ constexpr uint32_t kControllerModeToggleCombo = VPAD_BUTTON_STICK_L | VPAD_BUTTO
 constexpr uint32_t kVideoFeedToggleCombo = VPAD_BUTTON_RIGHT | VPAD_BUTTON_Y;
 
 
+// What the user picked in the config menu.
+bool sPluginEnabledSetting = kDefaultPluginEnabled;
+// What is in effect. Only follows the setting when an application starts:
+// the running application has already set up its video for one GamePad, so
+// switching the console to dual-GamePad mode underneath it is unsafe.
 bool sPluginEnabled = kDefaultPluginEnabled;
+bool sDebugLogEnabled = kDefaultDebugLogEnabled;
 bool sExperimentalPatchEnabled = true;
 bool sPerformanceModeEnabled = kDefaultPerformanceModeEnabled;
 
@@ -171,6 +181,8 @@ bool sDrcBufferIsDoubleSized = false;
 uint32_t sGX2CalcDRCSizeCalls = 0;
 uint32_t sGX2CopyToScanBufferCalls = 0;
 uint32_t sGX2CopyToDrc1Calls = 0;
+uint32_t sDrcFrames = 0;
+uint32_t sDrc0Copies = 0;
 GX2ColorBuffer sCachedTvColorBuffer = {};
 bool sHasCachedTvColorBuffer = false;
 uint32_t sDrc0VideoFrameCounter = 0;
@@ -233,7 +245,8 @@ void SaveSettingsToStorage() {
         return;
     }
     sSettingsDirty = false;
-    WUPSStorageAPI_StoreBool(nullptr, kStorageKeyEnabled, sPluginEnabled);
+    WUPSStorageAPI_StoreBool(nullptr, kStorageKeyEnabled, sPluginEnabledSetting);
+    WUPSStorageAPI_StoreBool(nullptr, kStorageKeyDebugLog, sDebugLogEnabled);
     WUPSStorageAPI_StoreU32(nullptr, kStorageKeyControllerMode, sControllerMode);
     WUPSStorageAPI_StoreU32(nullptr, kStorageKeyVideoFeedMode, sVideoFeedMode);
     WUPSStorageAPI_StoreU32(nullptr, kStorageKeyMotionMode, sMotionMode);
@@ -242,13 +255,21 @@ void SaveSettingsToStorage() {
     WUPSStorageAPI_StoreU32(nullptr, kStorageKeyDrc1VideoRate, sDrc1VideoRate);
     WUPSStorageAPI_StoreBool(nullptr, kStorageKeyPerformanceMode, sPerformanceModeEnabled);
     WUPSStorageAPI_StoreU32(nullptr, kStorageKeyControllerMappingChannel, sSyntheticControllerChannel);
-    WUPSStorageAPI_SaveStorage(false);
+    DebugLog::write("Saving settings...");
+    WUPSStorageError result = WUPSStorageAPI_SaveStorage(false);
+    DebugLog::write("Saving settings -> %d", static_cast<int>(result));
 }
 
 void LoadSettingsFromStorage() {
     bool pluginEnabled = kDefaultPluginEnabled;
     if (WUPSStorageAPI_GetBool(nullptr, kStorageKeyEnabled, &pluginEnabled) == WUPS_STORAGE_ERROR_SUCCESS) {
-        sPluginEnabled = pluginEnabled;
+        sPluginEnabledSetting = pluginEnabled;
+    }
+    sPluginEnabled = sPluginEnabledSetting;
+
+    bool debugLogEnabled = kDefaultDebugLogEnabled;
+    if (WUPSStorageAPI_GetBool(nullptr, kStorageKeyDebugLog, &debugLogEnabled) == WUPS_STORAGE_ERROR_SUCCESS) {
+        sDebugLogEnabled = debugLogEnabled;
     }
 
     sExperimentalPatchEnabled = true;
@@ -429,26 +450,38 @@ void FillSyntheticWpadInfo(WPADInfo *outInfo) {
 }
 
 void ApplyDualDrcMode(bool enabled) {
+    // Logged before and after each call: any of these can block.
+    DebugLog::write("ApplyDualDrcMode(%d)", enabled);
     if (enabled) {
+        DebugLog::write("  CCRCDCSetMultiDrc(2)...");
         sLastSetMultiResult = CCRCDCSetMultiDrc(2);
+        DebugLog::write("  CCRCDCSetMultiDrc(2) -> %d", static_cast<int>(sLastSetMultiResult));
         sLastMultiValue = 2;
 
         CCRCDCWowlWakeDrcArg wakeArg = {};
         wakeArg.state = CCR_CDC_WAKE_STATE_ACTIVE;
+        DebugLog::write("  CCRCDCWowlWakeDrc...");
         sLastWakeResult = CCRCDCWowlWakeDrc(&wakeArg);
+        DebugLog::write("  CCRCDCWowlWakeDrc -> 0x%08X", static_cast<unsigned>(sLastWakeResult));
 
         CCRCDCDrcState drc1State = {};
         drc1State.state = CCR_CDC_DRC_STATE_ACTIVE;
         sLastRequestedState = drc1State.state;
+        DebugLog::write("  CCRCDCSysSetDrcState(DRC1, %u)...", static_cast<unsigned>(drc1State.state));
         sLastSetStateResult = CCRCDCSysSetDrcState(CCR_CDC_DESTINATION_DRC1, &drc1State);
+        DebugLog::write("  CCRCDCSysSetDrcState -> %d", static_cast<int>(sLastSetStateResult));
         if (sLastSetStateResult != 0) {
             drc1State.state = CCR_CDC_DRC_STATE_WIIACTIVE;
             sLastRequestedState = drc1State.state;
+            DebugLog::write("  CCRCDCSysSetDrcState(DRC1, %u)...", static_cast<unsigned>(drc1State.state));
             sLastSetStateResult = CCRCDCSysSetDrcState(CCR_CDC_DESTINATION_DRC1, &drc1State);
+            DebugLog::write("  CCRCDCSysSetDrcState -> %d", static_cast<int>(sLastSetStateResult));
             if (sLastSetStateResult != 0) {
                 drc1State.state = CCR_CDC_DRC_STATE_SUBACTIVE;
                 sLastRequestedState = drc1State.state;
+                DebugLog::write("  CCRCDCSysSetDrcState(DRC1, %u)...", static_cast<unsigned>(drc1State.state));
                 sLastSetStateResult = CCRCDCSysSetDrcState(CCR_CDC_DESTINATION_DRC1, &drc1State);
+                DebugLog::write("  CCRCDCSysSetDrcState -> %d", static_cast<int>(sLastSetStateResult));
             }
         }
         return;
@@ -457,6 +490,7 @@ void ApplyDualDrcMode(bool enabled) {
     // Some SDK versions don't expose a DRC disconnect enum; simply
     // disable multi-DRC mode which will put the system back to single DRC.
     sLastSetMultiResult = CCRCDCSetMultiDrc(1);
+    DebugLog::write("  CCRCDCSetMultiDrc(1) -> %d", static_cast<int>(sLastSetMultiResult));
     sLastMultiValue = 1;
     sLastSetStateResult = 0;
     sLastWakeResult = 0;
@@ -464,9 +498,10 @@ void ApplyDualDrcMode(bool enabled) {
 }
 
 void PluginEnabledChanged(ConfigItemBoolean *, bool newValue) {
-    sPluginEnabled = newValue;
-    ApplyDualDrcMode(sPluginEnabled);
-    if (!sPluginEnabled && sPairing.getState() == DrcPairing::STATE_PAIRING) {
+    // Takes effect in ON_APPLICATION_START.
+    DebugLog::write("Plugin Enabled set to %d", newValue);
+    sPluginEnabledSetting = newValue;
+    if (!newValue && sPairing.getState() == DrcPairing::STATE_PAIRING) {
         sPairing.stopPairing();
     }
     MarkSettingsDirty();
@@ -509,6 +544,12 @@ void ControllerMappingChanged(ConfigItemMultipleValues *, uint32_t newValue) {
 
 void PerformanceModeChanged(ConfigItemBoolean *, bool newValue) {
     sPerformanceModeEnabled = newValue;
+    MarkSettingsDirty();
+}
+
+void DebugLogChanged(ConfigItemBoolean *, bool newValue) {
+    sDebugLogEnabled = newValue;
+    DebugLog::setEnabled(newValue);
     MarkSettingsDirty();
 }
 
@@ -753,6 +794,12 @@ DECL_FUNCTION(void,
               GX2SurfaceFormat surfaceFormat,
               GX2BufferingMode bufferingMode) {
     sGX2SetDRCBufferCalls++;
+    // Called on video setup, not every frame, so logging is fine here.
+    DebugLog::write("GX2SetDRCBuffer size=%u mode=%d buffering=%d (dual=%d)",
+                    static_cast<unsigned>(size),
+                    static_cast<int>(drcRenderMode),
+                    static_cast<int>(bufferingMode),
+                    sPluginEnabled && !sPerformanceModeEnabled);
     if (sPluginEnabled && sExperimentalPatchEnabled && !sPerformanceModeEnabled) {
         real_GX2SetDRCBuffer(buffer,
                              size,
@@ -845,6 +892,10 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *colorB
     if (isDrc0Target && sPluginEnabled && sExperimentalPatchEnabled) {
         DecideDrcCopies(!sPerformanceModeEnabled && sDrcBufferIsDoubleSized, copyDrc0, copyDrc1);
     }
+    if (isDrc0Target) {
+        sDrcFrames++;
+        sDrc0Copies += copyDrc0;
+    }
     if (copyDrc0) {
         real_GX2CopyColorBufferToScanBuffer(colorBuffer, scanTarget);
     }
@@ -881,8 +932,6 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *colorB
     // every frame -- either the same GamePad frame DRC0 just got, or the
     // most recently captured TV frame, depending on "Video Feed".
     if (colorBuffer != nullptr && (scanTarget == GX2_SCAN_TARGET_DRC || scanTarget == GX2_SCAN_TARGET_DRC0)) {
-        sGX2CopyToDrc1Calls++;
-
         // This copy is a full GPU resolve/blit of an entire frame, on top
         // of everything the game already does for TV+DRC0 -- the single
         // biggest cost this plugin adds, on hardware that wasn't fast to
@@ -894,6 +943,7 @@ DECL_FUNCTION(void, GX2CopyColorBufferToScanBuffer, const GX2ColorBuffer *colorB
         if (!copyDrc1) {
             return;
         }
+        sGX2CopyToDrc1Calls++;
 
         const GX2ColorBuffer *drc1Source = colorBuffer;
         if (sVideoFeedMode == VIDEO_FEED_TV && sHasCachedTvColorBuffer) {
@@ -1471,15 +1521,16 @@ int32_t StaticText_getCurrentValueSelectedDisplay(void *ctx, char *out_buf, int3
 }
 
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle root) {
+    DebugLog::write("Config menu opened");
     if (sPluginEnabled) {
         ApplyDualDrcMode(true);
     }
 
     if (WUPSConfigItemBoolean_AddToCategoryEx(root,
                                                "dual_drc_enabled",
-                                               "Plugin Enabled",
+                                               "Plugin Enabled (applies when next app starts)",
                                                kDefaultPluginEnabled,
-                                               sPluginEnabled,
+                                               sPluginEnabledSetting,
                                                &PluginEnabledChanged,
                                                "On",
                                                "Off") != WUPSCONFIG_API_RESULT_SUCCESS) {
@@ -1672,6 +1723,17 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }
 
+    if (WUPSConfigItemBoolean_AddToCategoryEx(root,
+                                               "dual_drc_debug_log",
+                                               "Debug Log (SD:/wiiu/dual_u.log)",
+                                               kDefaultDebugLogEnabled,
+                                               sDebugLogEnabled,
+                                               &DebugLogChanged,
+                                               "On",
+                                               "Off") != WUPSCONFIG_API_RESULT_SUCCESS) {
+        return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
+    }
+
     {
         static const char *const kControlsHelpLines[] = {
                 "----------In game button Controls----------",
@@ -1710,12 +1772,24 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 }
 
 void ConfigMenuClosedCallback() {
+    DebugLog::write("Config menu closed");
     SaveSettingsToStorage();
 }
 } // namespace
 
 INITIALIZE_PLUGIN() {
     LoadSettingsFromStorage();
+    DebugLog::setEnabled(sDebugLogEnabled);
+    DebugLog::beginSession();
+    DebugLog::write("Settings: enabled=%d controller=%u feed=%u motion=%u touch=%u rate0=%u rate1=%u performance=%d",
+                    sPluginEnabled,
+                    static_cast<unsigned>(sControllerMode),
+                    static_cast<unsigned>(sVideoFeedMode),
+                    static_cast<unsigned>(sMotionMode),
+                    static_cast<unsigned>(sTouchMode),
+                    static_cast<unsigned>(sDrc0VideoRate),
+                    static_cast<unsigned>(sDrc1VideoRate),
+                    sPerformanceModeEnabled);
     ApplyDualDrcMode(sPluginEnabled);
     WUPSConfigAPIOptionsV1 configOptions = {.name = "Dual U"};
     WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
@@ -1726,12 +1800,22 @@ ON_APPLICATION_START() {
     // into the previous application's memory, and its scan buffer is gone.
     sHasCachedTvColorBuffer = false;
     sDrcBufferIsDoubleSized = false;
-    if (sPluginEnabled) {
-        ApplyDualDrcMode(true);
+    sDrcFrames = 0;
+    sDrc0Copies = 0;
+    sGX2CopyToDrc1Calls = 0;
+
+    const bool wasEnabled = sPluginEnabled;
+    sPluginEnabled = sPluginEnabledSetting;
+    DebugLog::write("Application start: title %016llX, enabled=%d",
+                    static_cast<unsigned long long>(OSGetTitleID()),
+                    sPluginEnabled);
+    if (sPluginEnabled || wasEnabled) {
+        ApplyDualDrcMode(sPluginEnabled);
     }
 }
 
 ON_ACQUIRED_FOREGROUND() {
+    DebugLog::write("Foreground acquired");
     if (sPluginEnabled) {
         ApplyDualDrcMode(true);
     }
@@ -1740,11 +1824,16 @@ ON_ACQUIRED_FOREGROUND() {
 ON_RELEASE_FOREGROUND() {
     // Foreground-only memory (MEM1), where the TV buffer may live, is lost.
     sHasCachedTvColorBuffer = false;
+    DebugLog::write("Foreground released: %u GamePad frames, copied %u to first, %u to second",
+                    static_cast<unsigned>(sDrcFrames),
+                    static_cast<unsigned>(sDrc0Copies),
+                    static_cast<unsigned>(sGX2CopyToDrc1Calls));
     SaveSettingsToStorage();
     CCRCDCSetMultiDrc(1);
 }
 
 ON_APPLICATION_ENDS() {
+    DebugLog::write("Application end");
     SaveSettingsToStorage();
 }
 
